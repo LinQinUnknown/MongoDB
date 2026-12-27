@@ -150,6 +150,20 @@ public class WeatherService(ICollectionProvider provider)
 
 **Do not register these collections manually with `AddTransient`** — `DatabaseContext` is not in DI, so resolution fails at startup.
 
+**State kept per tenant.** Each collection resolved with a `DatabaseContext` is cached, together with its driver collection, index state and fetch size, and the database's service when the part names the database. That is about 5 KB per collection. A collection unused for `DatabaseOptions.DynamicCollectionIdleTime` (default one hour) has all of it dropped the next time the host uses any collection. Its next call builds it again: one extra round trip, with its indexes assured once, as after a restart.
+- A collection with a recorded index failure is kept, so health checks keep reporting it.
+- Collections built without a `DatabaseContext` are never dropped.
+- The monitor's list of collections is separate and keeps every collection it has seen.
+
+Set the option to `null` to keep everything for the life of the process, as before 2.27. A host that uses a new part per tenant, customer or day then grows without bound.
+```csharp
+builder.AddMongoDB(o =>
+{
+    o.DynamicCollectionIdleTime = TimeSpan.FromMinutes(30); // default one hour; null keeps everything
+});
+```
+In appsettings: `"MongoDB": { "DynamicCollectionIdleTime": "00:30:00" }`.
+
 The pattern is built up like this.
 The *repository* holds the *collection* inside.
 The *repository* exposes the functions, that you create, protecting any operation to be used directly.
