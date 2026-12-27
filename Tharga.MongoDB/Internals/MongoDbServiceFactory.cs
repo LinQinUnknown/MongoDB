@@ -20,7 +20,7 @@ internal class MongoDbServiceFactory : IMongoDbServiceFactory
     private readonly ICollectionPool _collectionPool;
     private readonly IInitiationLibrary _initiationLibrary;
     private readonly ILogger _logger;
-    private readonly ConcurrentDictionary<string, MongoDbService> _databaseDbServices = new();
+    private readonly ConcurrentDictionary<string, ServiceEntry> _databaseDbServices = new();
     private readonly SemaphoreSlim _lock = new(1, 1);
     private ICollectionInterceptor[] _interceptors = [];
 
@@ -71,6 +71,23 @@ internal class MongoDbServiceFactory : IMongoDbServiceFactory
     /// <summary>Precomputed so a deferred operation skips the enumeration pass entirely when unused.</summary>
     internal bool HasEnumerationInterceptors { get; private set; }
 
+    /// <summary>
+    /// When a cached service for a database named from a <see cref="DatabaseContext.DatabasePart"/> is dropped after
+    /// it is idle (#184). Held here rather than in the constructor, like <see cref="RecordingState"/>.
+    /// </summary>
+    internal IdleEviction Eviction
+    {
+        get => _eviction;
+        set
+        {
+            _eviction = value ?? IdleEviction.Never;
+            _evictionGate = _eviction.CreateGate();
+        }
+    }
+
+    private IdleEviction _eviction = IdleEviction.Never;
+    private IdleEviction.SweepGate _evictionGate = IdleEviction.Never.CreateGate();
+
     /// <summary>Runtime gate for how much per-call data is recorded. Null = record everything (back-compat).</summary>
     internal MonitorRecordingState RecordingState { get; set; }
 
@@ -87,25 +104,65 @@ internal class MongoDbServiceFactory : IMongoDbServiceFactory
         var mongoUrl = configuration.GetDatabaseUrl();
         var cacheKey = mongoUrl.Url;
 
-        if (_databaseDbServices.TryGetValue(cacheKey, out var dbService)) return dbService;
+        var eviction = _eviction;
+
+        if (_databaseDbServices.TryGetValue(cacheKey, out var entry)) return Used(entry, eviction);
 
         _lock.Wait();
         try
         {
-            if (_databaseDbServices.TryGetValue(cacheKey, out dbService)) return dbService;
+            if (_databaseDbServices.TryGetValue(cacheKey, out entry)) return Used(entry, eviction);
 
-            dbService = new MongoDbService(configuration, _mongoDbFirewallStateService, _mongoDbClientProvider, _executeLimiter, _collectionPool, _initiationLibrary, _logger);
+            var dbService = new MongoDbService(configuration, _mongoDbFirewallStateService, _mongoDbClientProvider, _executeLimiter, _collectionPool, _initiationLibrary, _logger);
             dbService.CollectionAccessEvent += (s, e) =>
             {
                 CollectionAccessEvent?.Invoke(s, e);
             };
-            _databaseDbServices.TryAdd(cacheKey, dbService);
-            return dbService;
+            //NOTE: Only a database named from a part is one of many; the others are a fixed set (#184).
+            var evictable = eviction.Enabled && !string.IsNullOrEmpty(configuration.GetDatabaseContext()?.DatabasePart);
+            entry = new ServiceEntry(dbService, evictable, eviction.Now());
+            _databaseDbServices.TryAdd(cacheKey, entry);
+            return Used(entry, eviction);
         }
         finally
         {
             _lock.Release();
         }
+    }
+
+    /// <summary>
+    /// Records the use, and drops services for part databases unused for the idle time (#184). A collection holds its
+    /// own service, so one still in use keeps working; a collection built later for that database gets a new one.
+    /// </summary>
+    private MongoDbService Used(ServiceEntry entry, IdleEviction eviction)
+    {
+        if (!eviction.Enabled) return entry.Service;
+
+        Volatile.Write(ref entry.LastUsed, eviction.Now());
+        if (_evictionGate.TryOpen())
+        {
+            foreach (var item in _databaseDbServices)
+            {
+                if (item.Value.Evictable && eviction.IsIdle(Volatile.Read(ref item.Value.LastUsed)))
+                    _databaseDbServices.TryRemove(item);
+            }
+        }
+
+        return entry.Service;
+    }
+
+    private sealed class ServiceEntry
+    {
+        public ServiceEntry(MongoDbService service, bool evictable, long lastUsed)
+        {
+            Service = service;
+            Evictable = evictable;
+            LastUsed = lastUsed;
+        }
+
+        public MongoDbService Service { get; }
+        public bool Evictable { get; }
+        public long LastUsed;
     }
 
     public void OnIndexUpdatedEvent(object sender, IndexUpdatedEventArgs e)

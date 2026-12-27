@@ -102,10 +102,13 @@ public static class MongoDbRegistrationExtensions
         services.AddSingleton<ExecuteLimiter>();
         services.AddSingleton<IExecuteLimiter>(sp => sp.GetRequiredService<ExecuteLimiter>());
         services.AddSingleton<IQueueMonitor>(sp => sp.GetRequiredService<ExecuteLimiter>());
-        services.AddSingleton<ICollectionPool, CollectionPool>();
+        //NOTE: One clock for every cache that drops a dynamic collection's state once it is idle (#184). A TimeProvider
+        //registered by the host is used, so tests can move time.
+        services.AddSingleton(sp => new IdleEviction(o.DynamicCollectionIdleTime, sp.GetService<TimeProvider>()));
+        services.AddSingleton<ICollectionPool>(sp => new CollectionPool(sp.GetRequiredService<IdleEviction>()));
         services.AddSingleton<IInitiationLibrary, InitiationLibrary>();
         services.AddSingleton<CollectionInfoCache>();
-        services.AddSingleton<ICollectionProviderCache, CollectionProviderCache>();
+        services.AddSingleton<ICollectionProviderCache>(sp => new CollectionProviderCache(sp.GetRequiredService<IdleEviction>()));
 
         foreach (var interceptorType in o._collectionInterceptors.Where(x => x.Type != null).Select(x => x.Type).Distinct())
         {
@@ -127,10 +130,11 @@ public static class MongoDbRegistrationExtensions
             factory.AllowDelayedCommit = o.AllowDelayedCommit;
             factory.CommandMonitor = serviceProvider.GetService<ICommandMonitorService>();
             factory.RecordingState = serviceProvider.GetService<MonitorRecordingState>();
+            factory.Eviction = serviceProvider.GetRequiredService<IdleEviction>();
             factory.Interceptors = BuildInterceptorChain(serviceProvider, o);
             return factory;
         });
-        services.AddSingleton<RepositoryConfigurationCache>();
+        services.AddSingleton(sp => new RepositoryConfigurationCache(sp.GetRequiredService<IdleEviction>()));
         services.AddTransient<IRepositoryConfigurationLoader>(serviceProvider =>
         {
             var mongoUrlBuilderLoader = serviceProvider.GetService<IMongoUrlBuilderLoader>();
