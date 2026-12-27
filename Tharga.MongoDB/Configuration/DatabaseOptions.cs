@@ -218,6 +218,22 @@ public record DatabaseOptions
     public TimeSpan? Quilt4NetHeartbeatInterval { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
+    /// How long a dynamic collection keeps its cached state while it is not used. A dynamic collection is one built
+    /// with a <see cref="DatabaseContext"/>, such as one per tenant through <see cref="ICollectionProvider"/>. Each
+    /// one holds a few kilobytes: the collection instance, the driver's collection, its index and fetch-size state,
+    /// and, when the part names the database, the database service. Without a limit, a host that uses a new part per
+    /// tenant, customer or day keeps all of it for the life of the process.
+    /// <para>
+    /// After this time without use, the state is dropped the next time the host uses any collection. The next call
+    /// for that part builds it again, checking the collection and assuring its indexes once, as after a restart. A
+    /// collection with a recorded index failure is kept, so health checks keep reporting it. A collection built
+    /// without a <see cref="DatabaseContext"/> is never dropped.
+    /// </para>
+    /// Set to <c>null</c> to keep everything for the life of the process. Default <c>TimeSpan.FromHours(1)</c>.
+    /// </summary>
+    public TimeSpan? DynamicCollectionIdleTime { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>
     /// Configuration for monitor. This is by default enabled.
     /// </summary>
     public MonitorOptions Monitor { get; set; } = new();

@@ -1534,11 +1534,9 @@ public abstract class DiskRepositoryCollectionBase<TEntity, TKey> : RepositoryCo
             };
         }
 
-        var semaphore = _fetchLocks.GetOrAdd(fullName, _ => new SemaphoreSlim(1, 1));
+        var semaphore = await AcquireFetchLockAsync(fullName);
         try
         {
-            await semaphore.WaitAsync();
-
             if (_collectionPool.TryGetCollection(fullName, out collection))
             {
                 return new StepResponse<IMongoCollection<TEntity>>
@@ -1594,7 +1592,7 @@ public abstract class DiskRepositoryCollectionBase<TEntity, TKey> : RepositoryCo
                 //initiateAction = InitiateAction.NoAction;
             }
 
-            if (initiate) _collectionPool.AddCollection(fullName, collection);
+            if (initiate) _collectionPool.AddCollection(fullName, collection, _databaseContext == null ? null : CreateRelease(fullName));
             await SetAutoFetchSizeIfNeededAsync(collection, fullName);
             return new StepResponse<IMongoCollection<TEntity>>
             {
@@ -1607,6 +1605,64 @@ public abstract class DiskRepositoryCollectionBase<TEntity, TKey> : RepositoryCo
         finally
         {
             semaphore.Release();
+        }
+    }
+
+    /// <summary>
+    /// Takes the lock that lets one caller at a time fetch and initiate the collection. A sweep can drop the lock of an
+    /// idle dynamic collection (#184) while a caller waits on it; that caller then holds a lock no one else takes, so it
+    /// lets go and takes the current one. Without this, it and a caller on the new lock would both add the collection.
+    /// </summary>
+    private static async Task<SemaphoreSlim> AcquireFetchLockAsync(string fullName)
+    {
+        while (true)
+        {
+            var semaphore = _fetchLocks.GetOrAdd(fullName, _ => new SemaphoreSlim(1, 1));
+            await semaphore.WaitAsync();
+            if (_fetchLocks.TryGetValue(fullName, out var current) && ReferenceEquals(current, semaphore)) return semaphore;
+            semaphore.Release();
+        }
+    }
+
+    /// <summary>
+    /// For a dynamic collection (built with a <see cref="DatabaseContext"/>), what the collection pool calls once the
+    /// collection has been idle for <see cref="Configuration.DatabaseOptions.DynamicCollectionIdleTime"/> (#184). It
+    /// captures values, not this instance, so the pool does not keep the collection alive.
+    /// </summary>
+    private Func<bool> CreateRelease(string fullName)
+    {
+        var collectionPool = _collectionPool;
+        var initiationLibrary = _initiationLibrary;
+        var serverName = ServerName;
+        var databaseName = DatabaseName;
+        var collectionName = ProtectedCollectionName;
+        return () => Release(collectionPool, initiationLibrary, fullName, serverName, databaseName, collectionName);
+    }
+
+    /// <summary>
+    /// Drops the collection's pool entry, initiation state, fetch size and fetch lock together, so the next use fetches
+    /// and initiates it again, once. Runs under the fetch lock, taken without waiting: it declines while a fetch holds
+    /// it, and the pool asks again at its next sweep. It also declines while the collection has recorded index
+    /// failures, which the unique-index health check reads from the initiation state.
+    /// </summary>
+    private static bool Release(ICollectionPool collectionPool, IInitiationLibrary initiationLibrary, string fullName, string serverName, string databaseName, string collectionName)
+    {
+        _fetchLocks.TryGetValue(fullName, out var semaphore);
+        if (semaphore != null && !semaphore.Wait(0)) return false;
+
+        try
+        {
+            if (initiationLibrary.GetFailedIndices(serverName, databaseName, collectionName).Count > 0) return false;
+            if (!collectionPool.TryRemoveIdle(fullName)) return false;
+
+            initiationLibrary.ResetInitiation(serverName, databaseName, collectionName);
+            _autoFetchSizeCache.TryRemove(fullName, out _);
+            if (semaphore != null) _fetchLocks.TryRemove(new KeyValuePair<string, SemaphoreSlim>(fullName, semaphore));
+            return true;
+        }
+        finally
+        {
+            semaphore?.Release();
         }
     }
 

@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections.Concurrent;
 using MongoDB.Driver;
 using Tharga.MongoDB.Configuration;
 
@@ -12,8 +11,7 @@ internal class RepositoryConfigurationInternal : IRepositoryConfigurationInterna
     private readonly DatabaseOptions _databaseOptions;
     private readonly string _environmentName;
     private readonly Lazy<DatabaseContext> _databaseContext;
-    private readonly ConcurrentDictionary<string, MongoDbConfig> _configurationCache;
-    private readonly ConcurrentDictionary<string, MongoUrl> _databaseUrlCache;
+    private readonly RepositoryConfigurationCache _cache;
 
     public RepositoryConfigurationInternal(IMongoUrlBuilderLoader mongoUrlBuilderLoader, IRepositoryConfiguration repositoryConfiguration, DatabaseOptions databaseOptions, Func<DatabaseContext> databaseContextLoader, RepositoryConfigurationCache cache, string environmentName = null)
     {
@@ -22,8 +20,7 @@ internal class RepositoryConfigurationInternal : IRepositoryConfigurationInterna
         _databaseOptions = databaseOptions;
         _environmentName = environmentName;
         _databaseContext = new Lazy<DatabaseContext>(() => databaseContextLoader?.Invoke());
-        _configurationCache = cache.Configurations;
-        _databaseUrlCache = cache.DatabaseUrls;
+        _cache = cache;
     }
 
     public ConfigurationName GetConfigurationName()
@@ -54,14 +51,14 @@ internal class RepositoryConfigurationInternal : IRepositoryConfigurationInterna
         {
             var configurationName = GetConfigurationName();
             var key = $"{_environmentName}.{configurationName}.{_databaseContext.Value?.CollectionName}.{_databaseContext.Value?.DatabasePart}";
-            if (_databaseUrlCache.TryGetValue(key, out var mongoUrl)) return mongoUrl;
+            if (_cache.TryGetDatabaseUrl(key, out var mongoUrl)) return mongoUrl;
 
             var result = _mongoUrlBuilderLoader.GetConnectionStringBuilder(_databaseContext.Value);
 
             mongoUrl = result.Builder.Build(result.ConnectionStringLoader(), _databaseContext.Value?.DatabasePart);
             mongoUrl = result.ApplyPoolSizeOverride(mongoUrl);
 
-            _databaseUrlCache.TryAdd(key, mongoUrl);
+            _cache.AddDatabaseUrl(key, mongoUrl);
             return mongoUrl;
         }
     }
@@ -70,10 +67,10 @@ internal class RepositoryConfigurationInternal : IRepositoryConfigurationInterna
     {
         var configurationName = GetConfigurationName();
         var key = $"{configurationName}.{_databaseContext.Value?.CollectionName}";
-        if (_configurationCache.TryGetValue(key, out var configuration)) return configuration;
+        if (_cache.TryGetConfiguration(key, out var configuration)) return configuration;
 
         configuration = _repositoryConfiguration.GetConfiguration(configurationName);
-        _configurationCache.TryAdd(key, configuration);
+        _cache.AddConfiguration(key, configuration);
         return configuration;
     }
 
